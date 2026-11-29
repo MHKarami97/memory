@@ -23,6 +23,21 @@ export class TranscriptDeduplicator {
       this.committedByIndex.set(resultIndex, text)
     }
 
+    return this.recordFresh(fresh, now)
+  }
+
+  /**
+   * Commits unfinalized interim text when a recognition instance ends or stops
+   * before emitting `isFinal: true`, deduplicating against already-committed text.
+   */
+  acceptSynthetic(rawText: string, now: number = Date.now()): string {
+    var text = TranscriptDeduplicator.normalize(rawText)
+    if (!text) return ''
+
+    return this.recordFresh(this.stripCommittedPart(text), now)
+  }
+
+  private recordFresh(fresh: string, now: number): string {
     if (!fresh || this.isQuickRepeat(fresh, now)) return ''
 
     this.instanceText = TranscriptDeduplicator.join(this.instanceText, fresh)

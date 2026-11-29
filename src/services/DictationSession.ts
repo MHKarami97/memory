@@ -37,6 +37,7 @@ export class DictationSession {
   private isStopped = false
   private hasFinished = false
   private committedText = ''
+  private pendingInterim = ''
   private instanceStartedAt = 0
   private instanceProducedResult = false
   private fastFailures = 0
@@ -113,18 +114,20 @@ export class DictationSession {
     this.fastFailures = 0
 
     var interim = ''
-    for (var i = event.resultIndex; i < event.results.length; i++) {
+    var startIndex = typeof event.resultIndex === 'number' ? event.resultIndex : 0
+    for (var i = startIndex; i < event.results.length; i++) {
       var result = event.results[i]
       var transcript: string = result[0]?.transcript ?? ''
 
       if (result.isFinal) {
         this.commitSegment(this.dedupe.accept(i, transcript))
       } else {
-        interim += transcript
+        interim = TranscriptDeduplicator.join(interim, transcript)
       }
     }
 
     var cleanInterim = this.dedupe.trimInterim(interim)
+    this.pendingInterim = cleanInterim
     this.callbacks.onInterim?.(cleanInterim)
     this.callbacks.onResult?.(TranscriptDeduplicator.join(this.committedText, cleanInterim), !cleanInterim)
   }
@@ -133,6 +136,19 @@ export class DictationSession {
     if (!segment) return
     this.committedText = TranscriptDeduplicator.join(this.committedText, segment)
     this.callbacks.onSegment?.(segment)
+  }
+
+  private flushPendingInterim(): void {
+    var pending = this.pendingInterim
+    this.pendingInterim = ''
+    if (!pending) return
+
+    var fresh = this.dedupe.acceptSynthetic(pending)
+    if (fresh) {
+      this.commitSegment(fresh)
+    }
+    this.callbacks.onInterim?.('')
+    this.callbacks.onResult?.(this.committedText, true)
   }
 
   private handleError(event: any): void {
@@ -162,6 +178,7 @@ export class DictationSession {
 
   private handleEnd(): void {
     this.recognition = null
+    this.flushPendingInterim()
 
     if (this.isStopped) {
       this.finish()
@@ -209,6 +226,7 @@ export class DictationSession {
     this.stopGraceTimer = null
 
     this.recognition = null
+    this.flushPendingInterim()
     this.callbacks.onEnd?.()
   }
 }

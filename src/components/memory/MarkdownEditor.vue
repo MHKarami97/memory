@@ -146,7 +146,7 @@
       </div>
     </div>
 
-    <!-- Active Dictation Real-time Interim Indicator -->
+    <!-- Active Dictation Real-time Status Indicator -->
     <div
       v-if="isDictating"
       class="px-3.5 py-1.5 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-100 dark:border-rose-900/40 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2"
@@ -154,7 +154,7 @@
       <div class="flex items-center gap-2 truncate">
         <span class="w-2 h-2 rounded-full bg-rose-500 animate-ping shrink-0"></span>
         <span class="font-bold shrink-0">میکروفون فعال است:</span>
-        <span class="truncate italic">{{ interimDictation }}</span>
+        <span class="truncate italic">{{ interimDictation || 'صحبت کنید، متن مستقیماً در کادر خاطره نوشته می‌شود...' }}</span>
       </div>
 
       <button
@@ -177,8 +177,12 @@
           ref="textareaRef"
           v-model="modelValue"
           :placeholder="isTextareaFocused || isDictating ? '' : TEXTAREA_PLACEHOLDER"
-          @focus="isTextareaFocused = true"
-          @blur="isTextareaFocused = false"
+          @focus="handleTextareaFocus"
+          @blur="handleTextareaBlur"
+          @click="syncCursorFromTextarea"
+          @keyup="syncCursorFromTextarea"
+          @select="syncCursorFromTextarea"
+          @input="handleTextareaInput"
           class="w-full h-72 md:h-80 p-4 bg-transparent text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 text-sm leading-relaxed outline-none resize-none font-sans"
           dir="rtl"
         ></textarea>
@@ -207,7 +211,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, defineAsyncComponent, onUnmounted } from 'vue'
+import { ref, computed, nextTick, defineAsyncComponent, onUnmounted, watch } from 'vue'
 import {
   Bold,
   Italic,
@@ -221,9 +225,20 @@ import {
 } from 'lucide-vue-next'
 import { renderMarkdownToHtml } from '@/utils/sanitize'
 import { speechRecognitionService } from '@/services/SpeechRecognitionService'
+import { TranscriptDeduplicator } from '@/services/TranscriptDeduplicator'
+import { composeDictatedText, splitContentForDictation, type TextSelectionRange } from '@/utils/dictationText'
 import { useToast } from '@/composables/useToast'
 
 const SmartEditModal = defineAsyncComponent(() => import('@/components/memory/SmartEditModal.vue'))
+
+interface ActiveDictationState {
+  token: number
+  prefix: string
+  suffix: string
+  committed: string
+  interim: string
+  caretOffset: number
+}
 
 const modelValue = defineModel<string>({ default: '' })
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
@@ -238,10 +253,87 @@ const isSmartEditOpen = ref(false)
 const isDictating = ref(false)
 const interimDictation = ref('')
 var dictationSession: { stop: () => void } | null = null
+var activeDictation: ActiveDictationState | null = null
+var activeSessionToken = 0
+var nextDictationToken = 0
+var isApplyingDictation = false
+var hasUserCursor = false
+var lastSelection: TextSelectionRange = { start: 0, end: 0 }
+
+watch(
+  modelValue,
+  () => {
+    if (!isApplyingDictation && document.activeElement !== textareaRef.value) {
+      hasUserCursor = false
+    }
+  },
+  { flush: 'sync' }
+)
 
 const renderedHtml = computed(() => {
   return renderMarkdownToHtml(modelValue.value)
 })
+
+function syncCursorFromTextarea() {
+  var el = textareaRef.value
+  if (!el) return
+  lastSelection = { start: el.selectionStart, end: el.selectionEnd }
+  hasUserCursor = true
+}
+
+function handleTextareaFocus() {
+  isTextareaFocused.value = true
+  syncCursorFromTextarea()
+}
+
+function handleTextareaBlur() {
+  syncCursorFromTextarea()
+  isTextareaFocused.value = false
+}
+
+function handleTextareaInput() {
+  syncCursorFromTextarea()
+  if (!activeDictation) return
+
+  if (!isDictating.value) {
+    // User started typing after stopping dictation; detach so late stop events won't overwrite manual edits.
+    activeDictation = null
+    return
+  }
+
+  var split = splitContentForDictation(modelValue.value || '', lastSelection)
+  activeDictation.prefix = split.prefix
+  activeDictation.suffix = split.suffix
+  activeDictation.committed = ''
+  activeDictation.interim = ''
+  activeDictation.caretOffset = split.prefix.length
+}
+
+function applyActiveDictation() {
+  if (!activeDictation) return
+
+  var result = composeDictatedText(
+    activeDictation.prefix,
+    activeDictation.committed,
+    activeDictation.interim,
+    activeDictation.suffix
+  )
+  activeDictation.caretOffset = result.caretOffset
+
+  isApplyingDictation = true
+  try {
+    modelValue.value = result.content
+  } finally {
+    isApplyingDictation = false
+  }
+
+  nextTick(() => {
+    var el = textareaRef.value
+    if (el && document.activeElement === el) {
+      el.setSelectionRange(result.caretOffset, result.caretOffset)
+    }
+  })
+}
 
 function openSmartEdit() {
   if (!modelValue.value.trim()) {
@@ -259,40 +351,69 @@ function applySmartEdit(text: string) {
 
 function toggleDictation() {
   if (isDictating.value) {
-    dictationSession?.stop()
+    var sessionToStop = dictationSession
     dictationSession = null
     isDictating.value = false
     interimDictation.value = ''
+    sessionToStop?.stop()
     return
   }
 
+  var token = ++nextDictationToken
+  activeSessionToken = token
+  var split = splitContentForDictation(modelValue.value || '', hasUserCursor ? lastSelection : null)
+
+  activeDictation = {
+    token,
+    prefix: split.prefix,
+    suffix: split.suffix,
+    committed: '',
+    interim: '',
+    caretOffset: split.prefix.length,
+  }
   isDictating.value = true
   interimDictation.value = ''
 
   dictationSession = speechRecognitionService.startLiveSystemDictation({
     onSegment: (newSegment) => {
-      appendDictatedSegment(newSegment)
+      if (!activeDictation || activeDictation.token !== token) return
+      activeDictation.committed = TranscriptDeduplicator.join(activeDictation.committed, newSegment)
+      activeDictation.interim = ''
       interimDictation.value = ''
+      applyActiveDictation()
     },
     onInterim: (interim) => {
+      if (!activeDictation || activeDictation.token !== token) return
+      activeDictation.interim = interim
       interimDictation.value = interim
+      applyActiveDictation()
     },
     onError: (err) => {
-      alert(err)
+      if (activeSessionToken !== token) return
+      if (activeDictation && activeDictation.token === token) {
+        lastSelection = { start: activeDictation.caretOffset, end: activeDictation.caretOffset }
+        hasUserCursor = true
+        activeDictation = null
+      }
+      activeSessionToken = 0
+      dictationSession = null
       isDictating.value = false
       interimDictation.value = ''
+      alert(err)
     },
     onEnd: () => {
+      if (activeSessionToken !== token) return
+      if (activeDictation && activeDictation.token === token) {
+        lastSelection = { start: activeDictation.caretOffset, end: activeDictation.caretOffset }
+        hasUserCursor = true
+        activeDictation = null
+      }
+      activeSessionToken = 0
+      dictationSession = null
       isDictating.value = false
       interimDictation.value = ''
     },
   })
-}
-
-function appendDictatedSegment(segment: string) {
-  var current = modelValue.value || ''
-  var separator = current === '' || /\s$/.test(current) ? '' : ' '
-  modelValue.value = current + separator + segment
 }
 
 async function insertMarkdown(prefix: string, suffix: string = '') {
@@ -312,8 +433,11 @@ async function insertMarkdown(prefix: string, suffix: string = '') {
 }
 
 onUnmounted(() => {
+  activeSessionToken = 0
+  activeDictation = null
   if (dictationSession) {
     dictationSession.stop()
+    dictationSession = null
   }
 })
 </script>
